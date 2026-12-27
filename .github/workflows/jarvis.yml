@@ -157,7 +157,7 @@ jobs:
               private func ask(_ text: String) {
                   reply = "Thinking..."
                   history.append(["role": "user", "parts": [["text": text]]])
-                  var call = URLRequest(url: URL(string: "https://generativelanguage.googleapis.com/v1beta/models/gemini-flash-lite:generateContent")!)
+                  var call = URLRequest(url: URL(string: "https://generativelanguage.googleapis.com/v1beta/models/gemini-3.5-flash-lite:generateContent")!)
                   call.httpMethod = "POST"
                   call.setValue("application/json", forHTTPHeaderField: "Content-Type")
                   call.setValue(key.trimmingCharacters(in: .whitespacesAndNewlines), forHTTPHeaderField: "x-goog-api-key")
