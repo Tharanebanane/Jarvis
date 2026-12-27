@@ -1,4 +1,3 @@
-
 name: Build Jarvis
 on: [push, workflow_dispatch]
 
@@ -19,6 +18,8 @@ jobs:
               @Published var heard = "Tap the circle and speak"
               @Published var reply = "At your service."
               @Published var listening = false
+              @AppStorage("key") var key = ""
+              private var history: [[String: Any]] = []
               private let engine = AVAudioEngine()
               private let recognizer = SFSpeechRecognizer(locale: Locale(identifier: "en-US"))
               private let voice = AVSpeechSynthesizer()
@@ -84,7 +85,24 @@ jobs:
               private func answer(_ text: String) {
                   let words = text.split(whereSeparator: { !$0.isLetter && !$0.isNumber }).map(String.init)
                   let has = { (word: String) in words.contains(word) }
-                  if has("timer") {
+                  if text.hasPrefix("run ") {
+                      shortcut(String(text.dropFirst(4)).replacingOccurrences(of: "shortcut ", with: ""))
+                  } else if has("flashlight") || has("torch") {
+                      torch(!has("off"))
+                  } else if has("brightness") {
+                      guard let value = words.compactMap({ Int($0) }).first else { say("Say for example: brightness 50."); return }
+                      UIScreen.main.brightness = CGFloat(min(max(value, 0), 100)) / 100
+                      say("Brightness set.")
+                  } else if has("battery") {
+                      UIDevice.current.isBatteryMonitoringEnabled = true
+                      say("Battery is at \(Int(UIDevice.current.batteryLevel * 100)) percent.")
+                  } else if words.first == "call" || words.first == "text" {
+                      let number = text.filter { $0.isNumber || $0 == "+" }
+                      guard !number.isEmpty else { say("Say the number, or run a shortcut for a contact."); return }
+                      open((words.first == "call" ? "tel:" : "sms:") + number, words.first == "call" ? "Phone" : "Messages")
+                  } else if !key.isEmpty && words.count > 7 {
+                      ask(text)
+                  } else if has("timer") {
                       let amount = words.compactMap { Int($0) }.first ?? (has("one") || has("a") ? 1 : 0)
                       guard amount > 0 && amount <= 1000 else { say("Say for example: timer for 5 minutes."); return }
                       let seconds = has("second") || has("seconds")
@@ -101,7 +119,8 @@ jobs:
                   } else if has("maps") { open("https://maps.apple.com", "Maps")
                   } else if has("music") { open("music://", "Music")
                   } else if has("hello") || has("hi") || has("hey") { say("Hello. How can I help?")
-                  } else { say("Try asking for the time, the date, a joke, a timer, YouTube, Maps or Music.") }
+                  } else if !key.isEmpty { ask(text)
+                  } else { say("Add an AI key with the gear button so I can answer that.") }
               }
 
               private func timer(_ seconds: Double, _ label: String) {
@@ -120,6 +139,51 @@ jobs:
                   }
               }
 
+              private func shortcut(_ name: String) {
+                  var parts = URLComponents(string: "shortcuts://run-shortcut")!
+                  parts.queryItems = [URLQueryItem(name: "name", value: name)]
+                  say("Running \(name).")
+                  if let url = parts.url { UIApplication.shared.open(url) }
+              }
+
+              private func torch(_ on: Bool) {
+                  guard let device = AVCaptureDevice.default(for: .video), device.hasTorch,
+                        (try? device.lockForConfiguration()) != nil else { say("No flashlight available."); return }
+                  device.torchMode = on ? .on : .off
+                  device.unlockForConfiguration()
+                  say(on ? "Flashlight on." : "Flashlight off.")
+              }
+
+              private func ask(_ text: String) {
+                  reply = "Thinking..."
+                  history.append(["role": "user", "parts": [["text": text]]])
+                  var call = URLRequest(url: URL(string: "https://generativelanguage.googleapis.com/v1beta/models/gemini-flash-latest:generateContent")!)
+                  call.httpMethod = "POST"
+                  call.setValue("application/json", forHTTPHeaderField: "Content-Type")
+                  call.setValue(key.trimmingCharacters(in: .whitespacesAndNewlines), forHTTPHeaderField: "x-goog-api-key")
+                  let system: [String: Any] = ["parts": [["text": "You are Jarvis, a polite British butler AI. Answer in at most three short sentences, plain text only."]]]
+                  let body: [String: Any] = ["system_instruction": system, "contents": history]
+                  call.httpBody = try? JSONSerialization.data(withJSONObject: body)
+                  URLSession.shared.dataTask(with: call) { data, _, _ in
+                      let json = data.flatMap { try? JSONSerialization.jsonObject(with: $0) } as? [String: Any]
+                      let first = (json?["candidates"] as? [[String: Any]])?.first
+                      let content = first?["content"] as? [String: Any]
+                      let parts = content?["parts"] as? [[String: Any]]
+                      let answer = parts?.compactMap { $0["text"] as? String }.joined()
+                      let problem = (json?["error"] as? [String: Any])?["message"] as? String
+                      DispatchQueue.main.async {
+                          if let answer = answer, !answer.isEmpty {
+                              self.history.append(["role": "model", "parts": [["text": answer]]])
+                              if self.history.count > 12 { self.history.removeFirst(2) }
+                              self.say(answer)
+                          } else {
+                              self.history.removeLast()
+                              self.say(problem ?? "I could not reach my AI brain.")
+                          }
+                      }
+                  }.resume()
+              }
+
               private func open(_ link: String, _ name: String) {
                   say("Opening \(name).")
                   if let url = URL(string: link) { UIApplication.shared.open(url) }
@@ -130,13 +194,19 @@ jobs:
                   try? AVAudioSession.sharedInstance().setCategory(.playback)
                   try? AVAudioSession.sharedInstance().setActive(true)
                   let line = AVSpeechUtterance(string: text)
-                  line.voice = AVSpeechSynthesisVoice(language: "en-GB")
+                  line.voice = AVSpeechSynthesisVoice.speechVoices()
+                      .filter { $0.language == "en-GB" && $0.gender == .male }
+                      .max { $0.quality.rawValue < $1.quality.rawValue }
+                      ?? AVSpeechSynthesisVoice(language: "en-GB")
+                  line.pitchMultiplier = 0.85
+                  line.rate = 0.48
                   voice.speak(line)
               }
           }
 
           struct ContentView: View {
               @StateObject private var jarvis = Jarvis()
+              @State private var settings = false
               var body: some View {
                   ZStack {
                       Color.black.ignoresSafeArea()
@@ -156,6 +226,19 @@ jobs:
                       .multilineTextAlignment(.center)
                       .padding()
                   }
+                  .overlay(alignment: .topTrailing) {
+                      Button { settings = true } label: {
+                          Image(systemName: "gearshape.fill").font(.title2).foregroundColor(.cyan).padding()
+                      }
+                  }
+                  .sheet(isPresented: $settings) {
+                      Form {
+                          Section("Gemini API key") {
+                              SecureField("Paste key here", text: jarvis.$key)
+                          }
+                          Button("Done") { settings = false }
+                      }
+                  }
               }
           }
 
@@ -165,11 +248,32 @@ jobs:
           }
           SWIFT
 
+          cat > Payload/Jarvis.app/Info.plist <<'PLIST'
+          <?xml version="1.0" encoding="UTF-8"?>
+          <plist version="1.0"><dict>
+          <key>CFBundleExecutable</key><string>Jarvis</string>
+          <key>CFBundleIdentifier</key><string>com.tharan.jarvis</string>
+          <key>CFBundleName</key><string>Jarvis</string>
+          <key>CFBundlePackageType</key><string>APPL</string>
+          <key>CFBundleShortVersionString</key><string>1.0</string>
+          <key>CFBundleVersion</key><string>1</string>
+          <key>MinimumOSVersion</key><string>16.0</string>
+          <key>LSRequiresIPhoneOS</key><true/>
+          <key>UIDeviceFamily</key><array><integer>1</integer></array>
+          <key>UILaunchScreen</key><dict/>
+          <key>NSCameraUsageDescription</key><string>Jarvis uses the flashlight.</string>
+          <key>NSMicrophoneUsageDescription</key><string>Jarvis listens to your commands.</string>
+          <key>NSSpeechRecognitionUsageDescription</key><string>Jarvis turns your speech into commands.</string>
+          </dict></plist>
+          PLIST
+
       - name: Compile
         run: |
           xcrun -sdk iphoneos swiftc -parse-as-library -swift-version 5 \
             -target arm64-apple-ios16.0 Jarvis.swift -o Payload/Jarvis.app/Jarvis
+          plutil -lint Payload/Jarvis.app/Info.plist
           zip -r Jarvis.ipa Payload
+          unzip -l Jarvis.ipa | grep Info.plist
 
       - uses: actions/upload-artifact@v4
         with:
