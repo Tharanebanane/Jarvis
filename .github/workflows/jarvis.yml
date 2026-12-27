@@ -1,0 +1,177 @@
+
+name: Build Jarvis
+on: [push, workflow_dispatch]
+
+jobs:
+  ipa:
+    runs-on: macos-latest
+    steps:
+      - name: Write source
+        run: |
+          mkdir -p Payload/Jarvis.app
+          cat > Jarvis.swift <<'SWIFT'
+          import SwiftUI
+          import Speech
+          import AVFoundation
+          import UserNotifications
+
+          final class Jarvis: NSObject, ObservableObject, UNUserNotificationCenterDelegate {
+              @Published var heard = "Tap the circle and speak"
+              @Published var reply = "At your service."
+              @Published var listening = false
+              private let engine = AVAudioEngine()
+              private let recognizer = SFSpeechRecognizer(locale: Locale(identifier: "en-US"))
+              private let voice = AVSpeechSynthesizer()
+              private var request: SFSpeechAudioBufferRecognitionRequest?
+              private var task: SFSpeechRecognitionTask?
+
+              override init() {
+                  super.init()
+                  UNUserNotificationCenter.current().delegate = self
+              }
+
+              func userNotificationCenter(_ center: UNUserNotificationCenter, willPresent notification: UNNotification,
+                  withCompletionHandler done: @escaping (UNNotificationPresentationOptions) -> Void) {
+                  done([.banner, .sound])
+              }
+
+              func tap() {
+                  if listening { finish(); return }
+                  SFSpeechRecognizer.requestAuthorization { status in
+                      AVAudioSession.sharedInstance().requestRecordPermission { ok in
+                          DispatchQueue.main.async {
+                              if status == .authorized && ok { self.start() }
+                              else { self.say("Please allow microphone and speech recognition in Settings.") }
+                          }
+                      }
+                  }
+              }
+
+              private func start() {
+                  guard !listening else { return }
+                  voice.stopSpeaking(at: .immediate)
+                  let session = AVAudioSession.sharedInstance()
+                  try? session.setCategory(.playAndRecord, mode: .default, options: [.defaultToSpeaker])
+                  try? session.setActive(true)
+                  let req = SFSpeechAudioBufferRecognitionRequest()
+                  request = req
+                  let input = engine.inputNode
+                  let format = input.outputFormat(forBus: 0)
+                  guard format.sampleRate > 0 else { say("No microphone available."); return }
+                  input.removeTap(onBus: 0)
+                  input.installTap(onBus: 0, bufferSize: 1024, format: format) { buffer, _ in req.append(buffer) }
+                  engine.prepare()
+                  do { try engine.start() } catch { say("I could not start the microphone."); return }
+                  heard = "Listening... tap again when done"
+                  listening = true
+                  task = recognizer?.recognitionTask(with: req) { result, _ in
+                      guard let result = result else { return }
+                      DispatchQueue.main.async {
+                          if self.listening { self.heard = result.bestTranscription.formattedString }
+                      }
+                  }
+              }
+
+              private func finish() {
+                  listening = false
+                  engine.stop()
+                  engine.inputNode.removeTap(onBus: 0)
+                  request?.endAudio()
+                  task?.cancel()
+                  answer(heard.lowercased())
+              }
+
+              private func answer(_ text: String) {
+                  let words = text.split(whereSeparator: { !$0.isLetter && !$0.isNumber }).map(String.init)
+                  let has = { (word: String) in words.contains(word) }
+                  if has("timer") {
+                      let amount = words.compactMap { Int($0) }.first ?? (has("one") || has("a") ? 1 : 0)
+                      guard amount > 0 && amount <= 1000 else { say("Say for example: timer for 5 minutes."); return }
+                      let seconds = has("second") || has("seconds")
+                      timer(Double(seconds ? amount : amount * 60), "\(amount) \(seconds ? "second" : "minute")")
+                  } else if has("time") {
+                      say("It is " + DateFormatter.localizedString(from: Date(), dateStyle: .none, timeStyle: .short))
+                  } else if has("date") || has("day") {
+                      say("Today is " + DateFormatter.localizedString(from: Date(), dateStyle: .full, timeStyle: .none))
+                  } else if has("joke") {
+                      say(["Why do programmers prefer dark mode? Because light attracts bugs.",
+                           "I would tell you a UDP joke, but you might not get it.",
+                           "Why did the computer get cold? It left its Windows open."].randomElement()!)
+                  } else if has("youtube") { open("https://youtube.com", "YouTube")
+                  } else if has("maps") { open("https://maps.apple.com", "Maps")
+                  } else if has("music") { open("music://", "Music")
+                  } else if has("hello") || has("hi") || has("hey") { say("Hello. How can I help?")
+                  } else { say("Try asking for the time, the date, a joke, a timer, YouTube, Maps or Music.") }
+              }
+
+              private func timer(_ seconds: Double, _ label: String) {
+                  let center = UNUserNotificationCenter.current()
+                  center.requestAuthorization(options: [.alert, .sound]) { ok, _ in
+                      DispatchQueue.main.async {
+                          guard ok else { self.say("Please allow notifications first."); return }
+                          let content = UNMutableNotificationContent()
+                          content.title = "Jarvis"
+                          content.body = "Your \(label) timer is done."
+                          content.sound = .default
+                          let trigger = UNTimeIntervalNotificationTrigger(timeInterval: seconds, repeats: false)
+                          center.add(UNNotificationRequest(identifier: UUID().uuidString, content: content, trigger: trigger))
+                          self.say("Timer set for \(label)s.")
+                      }
+                  }
+              }
+
+              private func open(_ link: String, _ name: String) {
+                  say("Opening \(name).")
+                  if let url = URL(string: link) { UIApplication.shared.open(url) }
+              }
+
+              private func say(_ text: String) {
+                  reply = text
+                  try? AVAudioSession.sharedInstance().setCategory(.playback)
+                  try? AVAudioSession.sharedInstance().setActive(true)
+                  let line = AVSpeechUtterance(string: text)
+                  line.voice = AVSpeechSynthesisVoice(language: "en-GB")
+                  voice.speak(line)
+              }
+          }
+
+          struct ContentView: View {
+              @StateObject private var jarvis = Jarvis()
+              var body: some View {
+                  ZStack {
+                      Color.black.ignoresSafeArea()
+                      VStack(spacing: 40) {
+                          Text("J.A.R.V.I.S.").font(.title.monospaced()).foregroundColor(.cyan)
+                          Button(action: jarvis.tap) {
+                              ZStack {
+                                  Circle().stroke(Color.cyan, lineWidth: 6)
+                                  Circle().fill(Color.cyan.opacity(jarvis.listening ? 0.7 : 0.2)).padding(24)
+                              }
+                              .frame(width: 220, height: 220)
+                              .shadow(color: .cyan, radius: jarvis.listening ? 40 : 12)
+                          }
+                          Text(jarvis.heard).foregroundColor(.gray)
+                          Text(jarvis.reply).font(.title3).foregroundColor(.white)
+                      }
+                      .multilineTextAlignment(.center)
+                      .padding()
+                  }
+              }
+          }
+
+          @main
+          struct JarvisApp: App {
+              var body: some Scene { WindowGroup { ContentView() } }
+          }
+          SWIFT
+
+      - name: Compile
+        run: |
+          xcrun -sdk iphoneos swiftc -parse-as-library -swift-version 5 \
+            -target arm64-apple-ios16.0 Jarvis.swift -o Payload/Jarvis.app/Jarvis
+          zip -r Jarvis.ipa Payload
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Jarvis
+          path: Jarvis.ipa
